@@ -630,6 +630,9 @@ type EncOptions struct {
 	Int64RangeOnly bool
 
 	NoFloats bool
+
+	// NoNegativeZero returns an error on attempts to encode a negative zero float.
+	NoNegativeZero bool
 }
 
 // CanonicalEncOptions returns EncOptions for "Canonical CBOR" encoding,
@@ -870,6 +873,7 @@ func (opts EncOptions) encMode() (*encMode, error) { //nolint:gocritic // ignore
 		disableKeyAsInt:           opts.DisableKeyAsInt,
 		int64RangeOnly:            opts.Int64RangeOnly,
 		noFloats:                  opts.NoFloats,
+		noNegativeZero:            opts.NoNegativeZero,
 	}
 	return &em, nil
 }
@@ -924,6 +928,7 @@ type encMode struct {
 	disableKeyAsInt           bool
 	int64RangeOnly            bool
 	noFloats                  bool
+	noNegativeZero            bool
 }
 
 var defaultEncMode, _ = EncOptions{}.encMode()
@@ -1024,6 +1029,7 @@ func (em *encMode) EncOptions() EncOptions {
 		DisableKeyAsInt:         em.disableKeyAsInt,
 		Int64RangeOnly:          em.int64RangeOnly,
 		NoFloats:                em.noFloats,
+		NoNegativeZero:          em.noNegativeZero,
 	}
 }
 
@@ -1154,10 +1160,13 @@ func encodeFloat(e *bytes.Buffer, em *encMode, v reflect.Value) error {
 	if em.noFloats {
 		return &UnsupportedTypeError{Type: v.Type()}
 	}
+	f64 := v.Float()
+	if em.noNegativeZero && f64 == 0 && math.Signbit(f64) {
+		return &UnsupportedValueError{msg: "floating-point negative zero"}
+	}
 	if b := em.encTagBytes(v.Type()); b != nil {
 		e.Write(b)
 	}
-	f64 := v.Float()
 	if math.IsNaN(f64) {
 		return encodeNaN(e, em, v)
 	}
@@ -2185,6 +2194,7 @@ func encodeMarshalerType(e *bytes.Buffer, em *encMode, v reflect.Value) error {
 			enforceSort:       em.sort == SortBytewiseLexical,
 			int64RangeOnly:    em.int64RangeOnly,
 			noFloats:          em.noFloats,
+			noNegativeZero:    em.noNegativeZero,
 		}
 		if em.mapKeyStringOnly {
 			dm.mapKeyTypeStrict = true

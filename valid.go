@@ -503,6 +503,11 @@ func (d *decoder) acceptableFloat(f float64) error {
 			CBORType: cborTypePrimitives.String(),
 			Message:  "floating-point infinity",
 		}
+	case d.dm.noNegativeZero && f == 0 && math.Signbit(f):
+		return &UnacceptableDataItemError{
+			CBORType: cborTypePrimitives.String(),
+			Message:  "floating-point negative zero",
+		}
 	}
 	return nil
 }
