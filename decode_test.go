@@ -5537,6 +5537,7 @@ func TestDecOptions(t *testing.T) {
 		KeepFloatPrecision:        true,
 		Int64RangeOnly:            true,
 		NoFloats:                  true,
+		NoNegativeZero:            true,
 	}
 	ov := reflect.ValueOf(opts1)
 	for i := 0; i < ov.NumField(); i++ {

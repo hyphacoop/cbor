@@ -965,6 +965,10 @@ type DecOptions struct {
 	Int64RangeOnly bool
 
 	NoFloats bool
+
+	// NoNegativeZero returns an UnacceptableDataItemError on an attempt to decode
+	// a negative zero float.
+	NoNegativeZero bool
 }
 
 // DecMode returns DecMode with immutable options and no tags (safe for concurrency).
@@ -1218,6 +1222,7 @@ func (opts DecOptions) decMode() (*decMode, error) { //nolint:gocritic // ignore
 		keepFloatPrecision:        opts.KeepFloatPrecision,
 		int64RangeOnly:            opts.Int64RangeOnly,
 		noFloats:                  opts.NoFloats,
+		noNegativeZero:            opts.NoNegativeZero,
 	}
 
 	return &dm, nil
@@ -1307,6 +1312,7 @@ type decMode struct {
 	keepFloatPrecision        bool
 	int64RangeOnly            bool
 	noFloats                  bool
+	noNegativeZero            bool
 }
 
 var defaultDecMode, _ = DecOptions{}.decMode()
@@ -1357,6 +1363,7 @@ func (dm *decMode) DecOptions() DecOptions {
 		KeepFloatPrecision:        dm.keepFloatPrecision,
 		Int64RangeOnly:            dm.int64RangeOnly,
 		NoFloats:                  dm.noFloats,
+		NoNegativeZero:            dm.noNegativeZero,
 	}
 }
 
