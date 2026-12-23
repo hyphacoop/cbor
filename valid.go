@@ -10,6 +10,7 @@ import (
 	"io"
 	"math"
 	"strconv"
+	"unicode/utf8"
 
 	"github.com/x448/float16"
 )
@@ -154,6 +155,9 @@ func (d *decoder) wellformedInternal(depth int, checkBuiltinTags bool) (int, err
 		if len(d.data)-d.off < valInt { // valInt+off may overflow integer
 			return 0, io.ErrUnexpectedEOF
 		}
+		if d.dm.enforceUTF8 && t == cborTypeTextString && !utf8.Valid(d.data[d.off:d.off+valInt]) {
+			return 0, &SemanticError{"cbor: invalid UTF-8 string"}
+		}
 		d.off += valInt
 
 	case cborTypeArray, cborTypeMap:
@@ -216,8 +220,17 @@ func (d *decoder) wellformedInternal(depth int, checkBuiltinTags bool) (int, err
 					// Measure bounds of next data item (map key), including head
 					end := d.off
 					// Check sort (bytewise lexicographic)
-					if prevKey != nil && bytes.Compare(prevKey, d.data[start:end]) > 0 {
-						return 0, &UnacceptableDataItemError{"map", "keys must be sorted"}
+					if prevKey != nil {
+						cmp := bytes.Compare(prevKey, d.data[start:end])
+						if cmp > 0 {
+							return 0, &UnacceptableDataItemError{"map", "keys must be sorted"}
+						}
+						// Duplicate keys are always next to each other in a sorted map
+						if cmp == 0 && d.dm.dupMapKey == DupMapKeyEnforcedAPF {
+							kd := decoder{data: prevKey, dm: d.dm}
+							key, _ := kd.parse(true)
+							return 0, &DupMapKeyError{key, j}
+						}
 					}
 					prevKey = d.data[start:end]
 				}
@@ -280,7 +293,11 @@ func (d *decoder) wellformedInternal(depth int, checkBuiltinTags bool) (int, err
 		}
 
 		// Do proper check of nested tag numbers
-		if d.dm.tagsMd == TagsLimited && d.dm.tags.getTypeFromTagNum(tagNums) == nil {
+		var item *tagItem
+		if d.dm.tags != nil {
+			item = d.dm.tags.getTagItemFromTagNum(tagNums)
+		}
+		if d.dm.tagsMd == TagsLimited && item == nil {
 			// Not registered
 			return 0, &UnacceptableDataItemError{
 				cborTypeTag.String(),
@@ -289,7 +306,16 @@ func (d *decoder) wellformedInternal(depth int, checkBuiltinTags bool) (int, err
 		}
 
 		// Check tag content.
-		return d.wellformedInternal(depth, checkBuiltinTags)
+		start := d.off
+		if depth, err = d.wellformedInternal(depth, checkBuiltinTags); err != nil {
+			return 0, err
+		}
+		if item != nil && item.opts.Validate != nil {
+			if err = item.opts.Validate(d.data[start:d.off]); err != nil {
+				return 0, err
+			}
+		}
+		return depth, nil
 
 	case cborTypePrimitives:
 		if d.dm.simpleValues != nil && ai <= 24 && d.dm.simpleValues.rejected[val] {

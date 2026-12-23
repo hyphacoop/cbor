@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/x448/float16"
 )
@@ -619,6 +620,8 @@ type EncOptions struct {
 	// influenced by whether or not a type implements json.Marshaler.
 	JSONMarshalerTranscoder Transcoder
 
+	// MapKeyStringOnly returns an error on attempts to encode a map key that isn't a string,
+	// based on both its Go type and its encoded CBOR type.
 	MapKeyStringOnly bool
 
 	SimpleValues *SimpleValueRegistry
@@ -633,6 +636,10 @@ type EncOptions struct {
 
 	// NoNegativeZero returns an error on attempts to encode a negative zero float.
 	NoNegativeZero bool
+
+	// EnforceUTF8 returns an error on attempts to encode a CBOR text string that isn't valid
+	// UTF-8, including map keys, struct field names, and text strings output by a Marshaler.
+	EnforceUTF8 bool
 }
 
 // CanonicalEncOptions returns EncOptions for "Canonical CBOR" encoding,
@@ -764,6 +771,7 @@ func (opts EncOptions) UserBufferEncModeWithTags(tags TagSet) (UserBufferEncMode
 	syncTags.RUnlock()
 	if len(ts) > 0 {
 		em.tags = ts
+		em.marshalerDecMode = em.newMarshalerDecMode()
 	}
 	return em, nil
 }
@@ -786,6 +794,7 @@ func (opts EncOptions) UserBufferEncModeWithSharedTags(tags TagSet) (UserBufferE
 		return nil, err
 	}
 	em.tags = tags
+	em.marshalerDecMode = em.newMarshalerDecMode()
 	return em, nil
 }
 
@@ -874,7 +883,9 @@ func (opts EncOptions) encMode() (*encMode, error) { //nolint:gocritic // ignore
 		int64RangeOnly:            opts.Int64RangeOnly,
 		noFloats:                  opts.NoFloats,
 		noNegativeZero:            opts.NoNegativeZero,
+		enforceUTF8:               opts.EnforceUTF8,
 	}
+	em.marshalerDecMode = em.newMarshalerDecMode()
 	return &em, nil
 }
 
@@ -929,6 +940,7 @@ type encMode struct {
 	int64RangeOnly            bool
 	noFloats                  bool
 	noNegativeZero            bool
+	enforceUTF8               bool
 }
 
 var defaultEncMode, _ = EncOptions{}.encMode()
@@ -1030,6 +1042,7 @@ func (em *encMode) EncOptions() EncOptions {
 		Int64RangeOnly:          em.int64RangeOnly,
 		NoFloats:                em.noFloats,
 		NoNegativeZero:          em.noNegativeZero,
+		EnforceUTF8:             em.enforceUTF8,
 	}
 }
 
@@ -1362,11 +1375,16 @@ func encodeByteString(e *bytes.Buffer, em *encMode, v reflect.Value) error {
 	return nil
 }
 
+var errInvalidUTF8 = &UnsupportedValueError{"string with invalid UTF-8"}
+
 func encodeString(e *bytes.Buffer, em *encMode, v reflect.Value) error {
 	if b := em.encTagBytes(v.Type()); b != nil {
 		e.Write(b)
 	}
 	s := v.String()
+	if em.enforceUTF8 && em.stringMajorType == cborTypeTextString && !utf8.ValidString(s) {
+		return errInvalidUTF8
+	}
 	encodeHead(e, byte(em.stringMajorType), uint64(len(s)))
 	e.WriteString(s)
 	return nil
@@ -1450,6 +1468,16 @@ func (me mapEncodeFunc) encode(e *bytes.Buffer, em *encMode, v reflect.Value) er
 		sort.Sort(&bytewiseKeyValueSorter{kvs: kvs, data: dst})
 	} else {
 		sort.Sort(&lengthFirstKeyValueSorter{kvs: kvs, data: dst})
+	}
+
+	// Different Go strings always have different encodings, unless the type encodes itself
+	if em.mapKeyStringOnly && v.Type().Key() != typeString {
+		for i := 1; i < len(kvs); i++ {
+			key := dst[kvs[i].offset:kvs[i].valueOffset]
+			if bytes.Equal(dst[kvs[i-1].offset:kvs[i-1].valueOffset], key) {
+				return &UnsupportedValueError{fmt.Sprintf("duplicate map key 0x%x", key)}
+			}
+		}
 	}
 
 	// This is where the encoded bytes are actually rearranged in the output buffer to reflect
@@ -1768,6 +1796,7 @@ func encodeStructEntries(e *bytes.Buffer, em *encMode, v reflect.Value, entries 
 	encodedHeadLen := encodeHead(e, byte(cborTypeMap), uint64(entries.Len()))
 	kvbegin := e.Len()
 	kvcount := 0
+	var prevKey []byte // Only set if sorted
 
 	// Single iteration logic for both paths
 	for offset := 0; offset < entries.Len(); offset++ {
@@ -1775,10 +1804,18 @@ func encodeStructEntries(e *bytes.Buffer, em *encMode, v reflect.Value, entries 
 		entry := entries.Get((start + offset) % entries.Len())
 
 		if entry.isUnknown {
+			if entry.cborKey != nil && bytes.Equal(prevKey, entry.cborKey) {
+				return &UnsupportedValueError{fmt.Sprintf("duplicate map key %#v", entry.key)}
+			}
+			prevKey = entry.cborKey
+
 			// Encode unknown field key using its actual type
 			if entry.key.Kind() == reflect.String {
 				// For string keys, respect the fieldName encoding mode
 				keyStr := entry.key.String()
+				if em.enforceUTF8 && em.fieldName != FieldNameToByteString && !utf8.ValidString(keyStr) {
+					return errInvalidUTF8
+				}
 				if em.fieldName == FieldNameToByteString {
 					encodeHead(e, byte(cborTypeByteString), uint64(len(keyStr)))
 				} else {
@@ -1803,6 +1840,11 @@ func encodeStructEntries(e *bytes.Buffer, em *encMode, v reflect.Value, entries 
 				return err
 			}
 			if encoded {
+				// An omitted field is allowed to have the same name as an unknown one
+				if entry.cborKey != nil && bytes.Equal(prevKey, entry.cborKey) {
+					return &UnsupportedValueError{fmt.Sprintf("duplicate map key %q", entry.field.name)}
+				}
+				prevKey = entry.cborKey
 				kvcount++
 			}
 		}
@@ -1855,6 +1897,10 @@ func encodeStruct(e *bytes.Buffer, em *encMode, v reflect.Value) (err error) {
 	structType, err := getEncodingStructType(v.Type())
 	if err != nil {
 		return err
+	}
+
+	if em.enforceUTF8 && em.fieldName != FieldNameToByteString && structType.hasInvalidUTF8Name {
+		return errInvalidUTF8
 	}
 
 	flds := structType.getFields(em)
@@ -2084,6 +2130,9 @@ func (tme textMarshalerEncoder) encode(e *bytes.Buffer, em *encMode, v reflect.V
 		e.Write(b)
 	}
 
+	if em.enforceUTF8 && !utf8.Valid(data) {
+		return errInvalidUTF8
+	}
 	encodeHead(e, byte(cborTypeTextString), uint64(len(data)))
 	e.Write(data)
 	return nil
@@ -2160,6 +2209,43 @@ func (jme jsonMarshalerEncoder) isEmpty(em *encMode, v reflect.Value) (bool, err
 	return false, nil
 }
 
+// newMarshalerDecMode returns the decoding mode used to check the output of a Marshaler.
+// It must be called again if any field of em changes, including the tags.
+func (em *encMode) newMarshalerDecMode() *decMode {
+	// Don't use getMarshalerDecMode, there are too many options to pass through
+	dm := &decMode{
+		maxNestedLevels:   maxMaxNestedLevels,
+		maxArrayElements:  maxMaxArrayElements,
+		maxMapPairs:       maxMaxMapPairs,
+		indefLength:       em.indefLength,
+		tagsMd:            em.tagsMd,
+		tags:              em.tags,
+		float64Only:       em.float64Only,
+		simpleValues:      em.simpleValues,
+		enforceIntPrefEnc: true, // XXX: special for us
+		mapKeyTypeStrict:  em.mapKeyStringOnly,
+		defaultMapType:    reflect.TypeOf(map[string]any{}), // XXX: special for us
+		enforceSort:       em.sort == SortBytewiseLexical,
+		int64RangeOnly:    em.int64RangeOnly,
+		noFloats:          em.noFloats,
+		noNegativeZero:    em.noNegativeZero,
+		enforceUTF8:       em.enforceUTF8,
+		dupMapKey:         DupMapKeyEnforcedAPF, // Only has an effect with enforceSort
+	}
+	if em.mapKeyStringOnly {
+		dm.mapKeyTypeStrict = true
+		dm.defaultMapType = reflect.TypeOf(map[string]any{})
+	}
+	if em.nanConvert == NaNConvertReject {
+		dm.nanDec = NaNDecodeForbidden
+	}
+	if em.infConvert == InfConvertReject {
+		dm.infDec = InfDecodeForbidden
+	}
+
+	return dm
+}
+
 func encodeMarshalerType(e *bytes.Buffer, em *encMode, v reflect.Value) error {
 	if (em.tagsMd == TagsForbidden || em.tagsMd == TagsLimited) && v.Type() == typeRawTag {
 		return errors.New("cbor: cannot encode cbor.RawTag when TagsMd is TagsForbidden or TagsLimited")
@@ -2177,41 +2263,14 @@ func encodeMarshalerType(e *bytes.Buffer, em *encMode, v reflect.Value) error {
 
 	// Verify returned CBOR data item from MarshalCBOR() is well-formed and passes tag validity for builtin tags 0-3.
 
-	// Don't use getMarshalerDecMode anymore, I need to pass through too many options
-	if em.marshalerDecMode == nil {
-		dm := &decMode{
-			maxNestedLevels:   maxMaxNestedLevels,
-			maxArrayElements:  maxMaxArrayElements,
-			maxMapPairs:       maxMaxMapPairs,
-			indefLength:       em.indefLength,
-			tagsMd:            em.tagsMd,
-			tags:              em.tags,
-			float64Only:       em.float64Only,
-			simpleValues:      em.simpleValues,
-			enforceIntPrefEnc: true, // XXX: special for us
-			mapKeyTypeStrict:  em.mapKeyStringOnly,
-			defaultMapType:    reflect.TypeOf(map[string]any{}), // XXX: special for us
-			enforceSort:       em.sort == SortBytewiseLexical,
-			int64RangeOnly:    em.int64RangeOnly,
-			noFloats:          em.noFloats,
-			noNegativeZero:    em.noNegativeZero,
-		}
-		if em.mapKeyStringOnly {
-			dm.mapKeyTypeStrict = true
-			dm.defaultMapType = reflect.TypeOf(map[string]any{})
-		}
-		if em.nanConvert == NaNConvertReject {
-			dm.nanDec = NaNDecodeForbidden
-		}
-		if em.infConvert == InfConvertReject {
-			dm.infDec = InfDecodeForbidden
-		}
-
-		// Cache this
-		em.marshalerDecMode = dm
+	dm := em.marshalerDecMode
+	if dm == nil {
+		// em wasn't created from EncOptions. Don't store this in em, because it might be
+		// in use by other goroutines.
+		dm = em.newMarshalerDecMode()
 	}
 
-	d := decoder{data: data, dm: em.marshalerDecMode}
+	d := decoder{data: data, dm: dm}
 	err = d.wellformed(false, true)
 	if err != nil {
 		return &MarshalerError{typ: v.Type(), err: err}
@@ -2273,7 +2332,17 @@ func encodeTag(e *bytes.Buffer, em *encMode, v reflect.Value) error {
 	}
 
 	// Marshal tag content
-	return encode(e, &vem, reflect.ValueOf(t.Content))
+	contentOffset := e.Len()
+	if err := encode(e, &vem, reflect.ValueOf(t.Content)); err != nil {
+		return err
+	}
+	if em.tags != nil {
+		item := em.tags.getTagItemFromTagNum([]uint64{t.Number})
+		if item != nil && item.opts.Validate != nil {
+			return item.opts.Validate(e.Bytes()[contentOffset:])
+		}
+	}
+	return nil
 }
 
 // computeHeadLen returns the number of bytes needed to encode a CBOR head without allocating.

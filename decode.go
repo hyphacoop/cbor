@@ -954,7 +954,10 @@ type DecOptions struct {
 
 	DisableKeyAsInt bool
 
-	// EnforceSort rejects maps that are not sorted in bytewise lexical order
+	// EnforceSort rejects maps that are not sorted in bytewise lexical order.
+	// If DupMapKey is DupMapKeyEnforcedAPF, then duplicate keys are also rejected in data that
+	// isn't decoded into a Go value, such as unknown struct fields, RawMessage, and the
+	// input of an Unmarshaler.
 	// It only applies of DefaultMapType is set
 	EnforceSort bool
 
@@ -969,6 +972,11 @@ type DecOptions struct {
 	// NoNegativeZero returns an UnacceptableDataItemError on an attempt to decode
 	// a negative zero float.
 	NoNegativeZero bool
+
+	// EnforceUTF8 rejects all input that has invalid UTF-8 in any text string, including
+	// data that isn't decoded into a Go value, such as unknown struct fields, RawMessage,
+	// and the input of an Unmarshaler. It takes priority over the UTF8 option.
+	EnforceUTF8 bool
 }
 
 // DecMode returns DecMode with immutable options and no tags (safe for concurrency).
@@ -1223,9 +1231,22 @@ func (opts DecOptions) decMode() (*decMode, error) { //nolint:gocritic // ignore
 		int64RangeOnly:            opts.Int64RangeOnly,
 		noFloats:                  opts.NoFloats,
 		noNegativeZero:            opts.NoNegativeZero,
+		enforceUTF8:               opts.EnforceUTF8,
 	}
+	dm.dupTextKeysPrechecked = dm.hasPrecheckedTextKeys()
 
 	return &dm, nil
+}
+
+// hasPrecheckedTextKeys returns true if wellformed only accepts maps with text string keys
+// that have no duplicates. That needs options that allow only one encoding for each key, so
+// that duplicate keys are always next to each other in a sorted map.
+func (dm *decMode) hasPrecheckedTextKeys() bool {
+	return dm.enforceSort &&
+		dm.dupMapKey == DupMapKeyEnforcedAPF &&
+		dm.enforceIntPrefEnc && // includes string lengths
+		dm.indefLength == IndefLengthForbidden &&
+		dm.mapKeyTypeStrict && dm.defaultMapType != nil // only text strings, see acceptableMapKey
 }
 
 // DecMode is the main interface for CBOR decoding.
@@ -1309,10 +1330,12 @@ type decMode struct {
 	mapKeyTypeStrict          bool
 	disableKeyAsInt           bool
 	enforceSort               bool
+	dupTextKeysPrechecked     bool // see hasPrecheckedTextKeys
 	keepFloatPrecision        bool
 	int64RangeOnly            bool
 	noFloats                  bool
 	noNegativeZero            bool
+	enforceUTF8               bool
 }
 
 var defaultDecMode, _ = DecOptions{}.decMode()
@@ -1364,6 +1387,7 @@ func (dm *decMode) DecOptions() DecOptions {
 		Int64RangeOnly:            dm.int64RangeOnly,
 		NoFloats:                  dm.noFloats,
 		NoNegativeZero:            dm.noNegativeZero,
+		EnforceUTF8:               dm.enforceUTF8,
 	}
 }
 
@@ -2391,11 +2415,14 @@ func (d *decoder) applyByteStringTextConversion(
 // to prevent creating an extra copy of string.  Caller should wrap returned
 // byte slice as string when needed.
 func (d *decoder) parseTextString() ([]byte, error) {
+	// With enforceUTF8 this was already checked by wellformed
+	checkUTF8 := d.dm.utf8 == UTF8RejectInvalid && !d.dm.enforceUTF8
+
 	_, _, val, indefiniteLength := d.getHeadWithIndefiniteLengthFlag()
 	if !indefiniteLength {
 		b := d.data[d.off : d.off+int(val)]
 		d.off += int(val)
-		if d.dm.utf8 == UTF8RejectInvalid && !utf8.Valid(b) {
+		if checkUTF8 && !utf8.Valid(b) {
 			return nil, &SemanticError{"cbor: invalid UTF-8 string"}
 		}
 		return b, nil
@@ -2406,7 +2433,7 @@ func (d *decoder) parseTextString() ([]byte, error) {
 		_, _, val = d.getHead()
 		x := d.data[d.off : d.off+int(val)]
 		d.off += int(val)
-		if d.dm.utf8 == UTF8RejectInvalid && !utf8.Valid(x) {
+		if checkUTF8 && !utf8.Valid(x) {
 			for !d.foundBreak() {
 				d.skip() // Skip remaining chunk on error
 			}
@@ -2572,8 +2599,12 @@ func (d *decoder) parseMapToMap(v reflect.Value, tInfo *typeInfo) error { //noli
 	keyIsInterfaceType := keyType == typeIntf // If key type is interface{}, need to check if key value is hashable.
 	var err, lastErr error
 	keyCount := v.Len()
+	// Different CBOR keys can become the same Go key if the key type has custom decoding, so
+	// only skip duplicate detection for types that keep the text as is.
+	detectDup := d.dm.dupMapKey == DupMapKeyEnforcedAPF &&
+		!(d.dm.dupTextKeysPrechecked && (keyType == typeString || keyIsInterfaceType))
 	var existingKeys map[any]bool // Store existing map keys, used for detecting duplicate map key.
-	if d.dm.dupMapKey == DupMapKeyEnforcedAPF {
+	if detectDup {
 		existingKeys = make(map[any]bool, keyCount)
 		if keyCount > 0 {
 			vKeys := v.MapKeys()
@@ -2637,7 +2668,7 @@ func (d *decoder) parseMapToMap(v reflect.Value, tInfo *typeInfo) error { //noli
 		v.SetMapIndex(keyValue, eleValue)
 
 		// Detect duplicate map key.
-		if d.dm.dupMapKey == DupMapKeyEnforcedAPF {
+		if detectDup {
 			newKeyCount := v.Len()
 			if newKeyCount == keyCount {
 				kvi := keyValue.Interface()
@@ -2733,6 +2764,22 @@ func (d *decoder) parseArrayToStruct(v reflect.Value, tInfo *typeInfo) error {
 }
 
 // parseMapToStruct needs to be fast so gocyclo can be ignored for now.
+// unknownMapKey converts a decoded map key to the key type of an unknown field's map.
+// It returns false if that isn't possible.
+func unknownMapKey(k any, keyType reflect.Type) (reflect.Value, bool) {
+	if k == nil {
+		return reflect.Zero(keyType), keyType.Kind() == reflect.Interface
+	}
+	key := reflect.ValueOf(k)
+	if key.Type().AssignableTo(keyType) {
+		return key, true
+	}
+	if key.Type() == typeString && keyType.Kind() == reflect.String {
+		return key.Convert(keyType), true
+	}
+	return reflect.Value{}, false
+}
+
 func (d *decoder) parseMapToStruct(v reflect.Value, tInfo *typeInfo) error { //nolint:gocyclo
 	structType := getDecodingStructType(tInfo.nonPtrType)
 	if structType.err != nil {
@@ -2798,6 +2845,9 @@ func (d *decoder) parseMapToStruct(v reflect.Value, tInfo *typeInfo) error { //n
 	// Keeps track of CBOR map keys to detect duplicate map key
 	keyCount := 0
 	var mapKeys map[any]struct{}
+	// This is only for keys that don't match a field. Different keys can match the same field,
+	// so that always needs to be checked.
+	detectUnmatchedDup := d.dm.dupMapKey == DupMapKeyEnforcedAPF && !d.dm.dupTextKeysPrechecked
 
 	errOnUnknownField := (d.dm.extraReturnErrors & ExtraDecErrorUnknownField) > 0
 
@@ -2879,7 +2929,7 @@ MapEntryLoop:
 				}
 			}
 
-			if (d.dm.dupMapKey == DupMapKeyEnforcedAPF || unknownField != nil) && f == nil {
+			if (detectUnmatchedDup || unknownField != nil) && f == nil {
 				k = string(keyBytes)
 			}
 		} else if t <= cborTypeNegativeInt && !d.dm.disableKeyAsInt { // uint/int
@@ -2961,8 +3011,42 @@ MapEntryLoop:
 		}
 
 		if f == nil {
+			// Two map keys that match the same struct field are immediately considered
+			// duplicates. This check detects duplicates between two map keys that do
+			// not match a struct field. It isn't needed if the unknown field is an error.
+			if detectUnmatchedDup && (unknownField != nil || !errOnUnknownField) {
+				if mapKeys == nil {
+					mapKeys = make(map[any]struct{}, 1)
+				}
+				mapKeys[k] = struct{}{}
+				newKeyCount := len(mapKeys)
+				if newKeyCount == keyCount {
+					err = &DupMapKeyError{k, j}
+					d.skip() // skip value
+					j++
+					// skip the rest of the map
+					for ; (hasSize && j < count) || (!hasSize && !d.foundBreak()); j++ {
+						d.skip()
+						d.skip()
+					}
+					return err
+				}
+				keyCount = newKeyCount
+			}
+
 			if unknownField != nil {
-				mapKey := reflect.ValueOf(k)
+				mapKey, ok := unknownMapKey(k, unknownFieldTypeInfo.keyTypeInfo.typ)
+				if !ok {
+					if err == nil {
+						err = &UnmarshalTypeError{
+							CBORType: t.String(),
+							GoType:   unknownFieldTypeInfo.keyTypeInfo.typ.String(),
+							errorMsg: "map key can't be stored in the unknown field",
+						}
+					}
+					d.skip() // skip value
+					continue
+				}
 				fv := reflect.New(unknownFieldTypeInfo.elemTypeInfo.typ).Elem()
 				if lastErr = d.parseToValue(fv, unknownFieldTypeInfo.elemTypeInfo); lastErr != nil {
 					err = lastErr
@@ -2982,30 +3066,6 @@ MapEntryLoop:
 					d.skip()
 				}
 				return err
-			}
-
-			// Two map keys that match the same struct field are immediately considered
-			// duplicates. This check detects duplicates between two map keys that do
-			// not match a struct field. If unknown field errors are enabled, then this
-			// check is never reached.
-			if d.dm.dupMapKey == DupMapKeyEnforcedAPF {
-				if mapKeys == nil {
-					mapKeys = make(map[any]struct{}, 1)
-				}
-				mapKeys[k] = struct{}{}
-				newKeyCount := len(mapKeys)
-				if newKeyCount == keyCount {
-					err = &DupMapKeyError{k, j}
-					d.skip() // skip value
-					j++
-					// skip the rest of the map
-					for ; (hasSize && j < count) || (!hasSize && !d.foundBreak()); j++ {
-						d.skip()
-						d.skip()
-					}
-					return err
-				}
-				keyCount = newKeyCount
 			}
 
 			d.skip() // Skip value

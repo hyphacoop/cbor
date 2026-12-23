@@ -9,6 +9,17 @@ import (
 	"sync"
 )
 
+// checkMapKey returns an error if the map key that was encoded starting at the given offset
+// isn't a string, and that's required.
+func checkMapKey(e *bytes.Buffer, em *encMode, offset int, mapType reflect.Type) error {
+	// The Go type is not enough to know this, because it might be ByteString or have a
+	// custom encoding
+	if em.mapKeyStringOnly && getType(e.Bytes()[offset]) != em.stringMajorType {
+		return &UnsupportedTypeError{mapType}
+	}
+	return nil
+}
+
 type mapKeyValueEncodeFunc struct {
 	kf, ef       encodeFunc
 	kpool, vpool sync.Pool
@@ -31,7 +42,11 @@ func (me *mapKeyValueEncodeFunc) encodeKeyValues(e *bytes.Buffer, em *encMode, v
 			iterk.SetIterKey(iter)
 			iterv.SetIterValue(iter)
 
+			offset := e.Len()
 			if err := me.kf(e, em, *iterk); err != nil {
+				return err
+			}
+			if err := checkMapKey(e, em, offset, v.Type()); err != nil {
 				return err
 			}
 			if err := me.ef(e, em, *iterv); err != nil {
@@ -48,6 +63,9 @@ func (me *mapKeyValueEncodeFunc) encodeKeyValues(e *bytes.Buffer, em *encMode, v
 
 		offset := e.Len()
 		if err := me.kf(e, em, *iterk); err != nil {
+			return err
+		}
+		if err := checkMapKey(e, em, offset, v.Type()); err != nil {
 			return err
 		}
 		valueOffset := e.Len()

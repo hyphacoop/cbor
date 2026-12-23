@@ -146,6 +146,15 @@ func (etm EncTagMode) valid() bool {
 type TagOptions struct {
 	DecTag DecTagMode
 	EncTag EncTagMode
+
+	// Validate is an optional function that checks the content of the tag. It's given the
+	// content as well-formed CBOR, without the tag number, and must not modify or keep it.
+	//
+	// If it returns an error, that fails the encoding or decoding. When decoding, it's
+	// called for every matching tag in the input, including in data that isn't decoded
+	// into a Go value. When encoding, it's called for Tag values and for the output of a
+	// Marshaler, but not for values of the registered type that don't implement Marshaler.
+	Validate func(content []byte) error
 }
 
 // TagSet is an interface to add and remove tag info.  It is used by EncMode and DecMode
@@ -163,6 +172,7 @@ type TagSet interface {
 type tagProvider interface {
 	getTagItemFromType(t reflect.Type) *tagItem
 	getTypeFromTagNum(num []uint64) reflect.Type
+	getTagItemFromTagNum(num []uint64) *tagItem
 }
 
 type tagItem struct {
@@ -205,9 +215,16 @@ func (t tagSet) getTagItemFromType(typ reflect.Type) *tagItem {
 }
 
 func (t tagSet) getTypeFromTagNum(num []uint64) reflect.Type {
-	for typ, tag := range t {
+	if tag := t.getTagItemFromTagNum(num); tag != nil {
+		return tag.contentType
+	}
+	return nil
+}
+
+func (t tagSet) getTagItemFromTagNum(num []uint64) *tagItem {
+	for _, tag := range t {
 		if tag.equalTagNum(num) {
-			return typ
+			return tag
 		}
 	}
 	return nil
@@ -266,6 +283,13 @@ func (t *syncTagSet) getTypeFromTagNum(num []uint64) reflect.Type {
 	rt := t.t.getTypeFromTagNum(num)
 	t.RUnlock()
 	return rt
+}
+
+func (t *syncTagSet) getTagItemFromTagNum(num []uint64) *tagItem {
+	t.RLock()
+	ti := t.t.getTagItemFromTagNum(num)
+	t.RUnlock()
+	return ti
 }
 
 func newTagItem(opts TagOptions, contentType reflect.Type, num uint64, nestedNum ...uint64) (*tagItem, error) {

@@ -5538,6 +5538,7 @@ func TestDecOptions(t *testing.T) {
 		Int64RangeOnly:            true,
 		NoFloats:                  true,
 		NoNegativeZero:            true,
+		EnforceUTF8:               true,
 	}
 	ov := reflect.ValueOf(opts1)
 	for i := 0; i < ov.NumField(); i++ {

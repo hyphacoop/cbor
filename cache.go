@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 )
 
 type encodeFuncs struct {
@@ -187,6 +188,7 @@ type encodingStructType struct {
 	lengthFirstFields  fields
 	unknownField       *field
 	omitEmptyFieldsIdx []int
+	hasInvalidUTF8Name bool
 	err                error
 	toArray            bool
 }
@@ -316,6 +318,13 @@ func getEncodingStructType(t reflect.Type) (*encodingStructType, error) {
 	}
 	putEncodeBuffer(e)
 
+	hasInvalidUTF8Name := false
+	for _, f := range flds {
+		if !utf8.ValidString(f.name) {
+			hasInvalidUTF8Name = true
+		}
+	}
+
 	if err != nil {
 		structType := &encodingStructType{err: err}
 		encodingStructTypeCache.Store(t, structType)
@@ -340,6 +349,7 @@ func getEncodingStructType(t reflect.Type) (*encodingStructType, error) {
 		lengthFirstFields:  lengthFirstFields,
 		omitEmptyFieldsIdx: omitEmptyIdx,
 		unknownField:       unknownField,
+		hasInvalidUTF8Name: hasInvalidUTF8Name,
 	}
 
 	encodingStructTypeCache.Store(t, structType)
